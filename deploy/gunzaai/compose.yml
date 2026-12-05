@@ -1,0 +1,101 @@
+# OpenReply on gunzaai (45.55.57.97), served at https://reply.gunzaai.com.
+#
+# Lives in /opt/openreply with its .env next to it. The image is built off the
+# box (deploy/gunzaai/deploy.sh) because gunzaai has 1 vCPU and 2 GB of RAM and
+# also serves members.ngunza.com, so a Next.js build there would starve it.
+#
+# Differences from the repo's docker-compose files, on purpose:
+#   - Postgres and Redis publish no host ports. The stock compose file maps
+#     5432 and 6379 with default credentials, which on a public droplet with
+#     ufw inactive would expose both to the internet.
+#   - The web app binds to 127.0.0.1 only; nginx terminates TLS in front of it.
+#   - Every service has a memory cap so a leak cannot take down the box.
+
+name: openreply
+
+x-app: &app
+  image: openreply-app:${OPENREPLY_TAG:-latest}
+  restart: unless-stopped
+  env_file: .env
+  environment:
+    DATABASE_URL: postgresql://openreply:${POSTGRES_PASSWORD}@postgres:5432/openreply
+    REDIS_URL: redis://redis:6379
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: openreply
+      POSTGRES_USER: openreply
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openreply -d openreply"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # BullMQ needs noeviction; appendonly keeps queued DMs across restarts.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  web:
+    <<: *app
+    command: ["sh", "-c", "npx prisma migrate deploy && exec npm run start"]
+    ports:
+      - "127.0.0.1:3170:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/api/health').then(() => process.exit(0), () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    mem_limit: 640m
+
+  worker:
+    <<: *app
+    command: ["npm", "run", "worker"]
+    mem_limit: 448m
+
+  cron:
+    <<: *app
+    command: ["sh", "scripts/cron.sh"]
+    environment:
+      DATABASE_URL: postgresql://openreply:${POSTGRES_PASSWORD}@postgres:5432/openreply
+      REDIS_URL: redis://redis:6379
+      CRON_BASE_URL: http://web:3000
+    depends_on:
+      web:
+        condition: service_healthy
+    mem_limit: 64m
+
+volumes:
+  pgdata:
+  redisdata:

@@ -5,6 +5,7 @@ import { PrismaAdapter } from "@auth/prisma-adapter";
 import { prisma } from "@/lib/db/client";
 import { ensureWorkspaceForUser, getPrimaryWorkspace } from "@/lib/workspace";
 import { isEmailAllowedToSignIn } from "@/lib/env";
+import { sendLoginEmail } from "@/lib/login-email";
 
 type AdapterPrismaClient = Parameters<typeof PrismaAdapter>[0];
 
@@ -13,23 +14,43 @@ const emailFrom = process.env.EMAIL_FROM ?? "OpenReply <login@example.com>";
 // self-hosters who do not want a third-party mail service. Resend stays the
 // default, so an existing deployment is unaffected.
 const smtpServer = process.env.EMAIL_SERVER;
+// Setting SENDGRID_API_KEY sends magic links as a plain letter through
+// SendGrid's API (lib/login-email.ts). It takes over from SMTP and Resend.
+const sendgridKey = process.env.SENDGRID_API_KEY;
 
 /**
  * Provider id the login form has to sign in with. It differs per transport,
  * so it is derived here rather than hardcoded at the call site.
  */
-export const EMAIL_PROVIDER_ID = smtpServer ? "nodemailer" : "resend";
+export const EMAIL_PROVIDER_ID = sendgridKey
+  ? "sendgrid"
+  : smtpServer
+    ? "nodemailer"
+    : "resend";
+
+function emailProvider(): NextAuthConfig["providers"][number] {
+  if (sendgridKey) {
+    return {
+      id: "sendgrid",
+      name: "Email",
+      type: "email",
+      maxAge: 24 * 60 * 60,
+      async sendVerificationRequest({ identifier, url }) {
+        await sendLoginEmail({ to: identifier, url, apiKey: sendgridKey });
+      },
+    };
+  }
+  return smtpServer
+    ? Nodemailer({ server: smtpServer, from: emailFrom })
+    : Resend({
+        apiKey: process.env.RESEND_API_KEY ?? "missing-resend-api-key",
+        from: emailFrom,
+      });
+}
 
 export const authConfig = {
   adapter: PrismaAdapter(prisma as unknown as AdapterPrismaClient),
-  providers: [
-    smtpServer
-      ? Nodemailer({ server: smtpServer, from: emailFrom })
-      : Resend({
-          apiKey: process.env.RESEND_API_KEY ?? "missing-resend-api-key",
-          from: emailFrom,
-        }),
-  ],
+  providers: [emailProvider()],
   callbacks: {
     // Runs before the magic link is sent, so a blocked address never receives
     // one, and again when the link is verified.
