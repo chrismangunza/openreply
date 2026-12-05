@@ -948,6 +948,74 @@ describe("DM Worker — one private reply per comment", () => {
     );
   });
 
+  it("should let a catch-all message a person only once per cooldown", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, matchAnyWord: true, keywords: [] },
+    ]);
+    // No other campaign used this comment's private reply, but a DM went to
+    // the same person from an earlier comment.
+    mockPrisma.dmLog.findFirst.mockImplementation(
+      async (args: { where?: { status?: string; commenterId?: string } } = {}) => {
+        if (args.where?.status !== "SENT") return { commenterName: "commenter_user" };
+        return args.where?.commenterId === "commenter_999"
+          ? { automation: { name: "W1 CAPITAL" } }
+          : null;
+      }
+    );
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          instagramAccountId: "ig_account_row_1",
+          commenterId: "commenter_999",
+          commentId: { not: "comment_555" },
+          status: "SENT",
+          createdAt: { gte: expect.any(Date) },
+        }),
+      })
+    );
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: "SKIPPED_DEDUP",
+          errorMessage: expect.stringContaining("W1 CAPITAL"),
+        }),
+      })
+    );
+  });
+
+  it("should let a catch-all message someone it has not messaged before", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, matchAnyWord: true, keywords: [] },
+    ]);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendPrivateReply).toHaveBeenCalled();
+  });
+
+  it("should keep answering every comment for keyword campaigns", async () => {
+    // A keyword campaign never runs the per-person lookup, even when the same
+    // person was messaged before: they asked for this resource.
+    mockPrisma.dmLog.findFirst.mockImplementation(
+      async (args: { where?: { status?: string; commenterId?: string } } = {}) => {
+        if (args.where?.status !== "SENT") return { commenterName: "commenter_user" };
+        return args.where?.commenterId ? { automation: { name: "W1 CAPITAL" } } : null;
+      }
+    );
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendPrivateReply).toHaveBeenCalled();
+  });
+
   it("should not fall back to a plain-text private reply when the window is the problem", async () => {
     mockPrisma.automation.findMany.mockResolvedValue([
       {
