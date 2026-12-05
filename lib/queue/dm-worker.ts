@@ -67,6 +67,11 @@ import { ZernioApiError } from "@/lib/zernio/client";
 
 const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
 
+// A catch-all ("any word") campaign messages a person at most once in this
+// window, counting DMs any campaign on the account sent them.
+const ANY_WORD_COMMENTER_COOLDOWN_DAYS = 30;
+const ANY_WORD_COMMENTER_COOLDOWN_MS = ANY_WORD_COMMENTER_COOLDOWN_DAYS * 24 * 60 * 60 * 1000;
+
 // How long to wait before re-checking a follow that came back false: one
 // delay per re-check, each counted from the previous check.
 //
@@ -642,6 +647,37 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         },
       });
       continue;
+    }
+
+    // An "any word" campaign answers every comment, so without a limit a person
+    // who comments three times gets the same opener three times, and someone a
+    // keyword campaign just messaged gets pitched again when they comment
+    // "thanks". Message each person once per cooldown from a catch-all.
+    // Keyword campaigns stay per comment: the person asked for that resource.
+    if (automation.matchAnyWord && commenterId) {
+      const recentlyMessaged = await prisma.dmLog.findFirst({
+        where: {
+          instagramAccountId: automation.instagramAccountId,
+          commenterId,
+          commentId: { not: commentId },
+          status: "SENT",
+          createdAt: { gte: new Date(Date.now() - ANY_WORD_COMMENTER_COOLDOWN_MS) },
+        },
+        select: { automation: { select: { name: true } } },
+      });
+      if (recentlyMessaged) {
+        await prisma.dmLog.update({
+          where: {
+            automationId_commentId: { automationId: automation.id, commentId },
+          },
+          data: {
+            status: "SKIPPED_DEDUP",
+            matchedKeyword: matchResult.matchedKeyword,
+            errorMessage: `Already messaged this person in the last ${ANY_WORD_COMMENTER_COOLDOWN_DAYS} days (${recentlyMessaged.automation?.name ?? "another campaign"})`,
+          },
+        });
+        continue;
+      }
     }
 
     const usage = await reserveWorkspaceDMSend(automation.workspaceId);
